@@ -7,11 +7,7 @@ import pc from 'picocolors';
 
 import { readSkillLock, getGitHubToken, type SkillLockEntry } from './skill-lock.ts';
 import { computeSkillFolderHash, readLocalLock, type LocalSkillLockEntry } from './local-lock.ts';
-import {
-  formatSourceInput,
-  buildUpdateInstallSource,
-  buildLocalUpdateSource,
-} from './update-source.ts';
+import { formatSourceInput, buildUpdateInstallSource } from './update-source.ts';
 import { cloneRepo, cleanupTempDir } from './git.ts';
 import { discoverSkills } from './skills.ts';
 import { fetchRepoTree, findSkillMdPaths, getSkillFolderHashFromTree } from './blob.ts';
@@ -193,6 +189,11 @@ export function getInstallSource(skill: SkippedSkill): string {
   return formatSourceInput(url, skill.ref);
 }
 
+function getGlobalUpdateGroupKey(entry: SkillLockEntry): string {
+  const source = entry.sourceType === 'github' ? entry.source : entry.sourceUrl || entry.source;
+  return JSON.stringify([entry.sourceType, entry.ref || '', source]);
+}
+
 export function printSkippedSkills(skipped: SkippedSkill[]): void {
   if (skipped.length === 0) return;
   console.log();
@@ -323,14 +324,15 @@ export async function updateGlobalSkills(
 
   const bySource = new Map<string, typeof checkable>();
   for (const item of checkable) {
-    const source = item.entry.source;
-    const existing = bySource.get(source) || [];
+    const groupKey = getGlobalUpdateGroupKey(item.entry);
+    const existing = bySource.get(groupKey) || [];
     existing.push(item);
-    bySource.set(source, existing);
+    bySource.set(groupKey, existing);
   }
 
-  for (const [source, itemsForSource] of bySource) {
+  for (const [groupKey, itemsForSource] of bySource) {
     const firstEntry = itemsForSource[0]!.entry;
+    const source = firstEntry.source;
     const sourceUrl = firstEntry.sourceUrl || firstEntry.source;
     let tempDir: string | null = null;
 
@@ -350,7 +352,7 @@ export async function updateGlobalSkills(
         const discoveredPaths = findSkillMdPaths(tree);
 
         const allLockedForSource = Object.entries(lock.skills)
-          .filter(([_, entry]) => entry.source === source)
+          .filter(([_, entry]) => getGlobalUpdateGroupKey(entry) === groupKey)
           .map(([name, _]) => name);
 
         const deletedSkills = await checkAndPromptForDeletions(
@@ -382,7 +384,7 @@ export async function updateGlobalSkills(
       });
 
       const allLockedForSource = Object.entries(lock.skills)
-        .filter(([_, entry]) => entry.source === source)
+        .filter(([_, entry]) => getGlobalUpdateGroupKey(entry) === groupKey)
         .map(([name, _]) => name);
 
       const deletedSkills = await checkAndPromptForDeletions(
@@ -453,11 +455,15 @@ export async function updateGlobalSkills(
       );
       continue;
     }
-    const result = spawnSync(process.execPath, [cliEntry, 'add', installUrl, '-g', '-y'], {
-      stdio: ['inherit', 'pipe', 'pipe'],
-      encoding: 'utf-8',
-      shell: process.platform === 'win32',
-    });
+    const result = spawnSync(
+      process.execPath,
+      [cliEntry, 'add', installUrl, '--skill', update.name, '-g', '-y'],
+      {
+        stdio: ['inherit', 'pipe', 'pipe'],
+        encoding: 'utf-8',
+        shell: process.platform === 'win32',
+      }
+    );
 
     if (result.status === 0) {
       successCount++;
@@ -526,12 +532,15 @@ export async function updateProjectSkills(
   console.log(`${TEXT}Refreshing ${updatable.length} skill(s)...${RESET}`);
   console.log();
 
+  // Group by effective source (sourceUrl || source).
+  // Different hosts must not mix — e.g. same owner/repo on github.com
+  // vs a self-hosted GitLab are separate clone groups.
   const bySource = new Map<string, typeof updatable>();
   for (const skill of updatable) {
-    const source = skill.entry.source;
-    const existing = bySource.get(source) || [];
+    const effectiveSource = skill.entry.sourceUrl || skill.entry.source;
+    const existing = bySource.get(effectiveSource) || [];
     existing.push(skill);
-    bySource.set(source, existing);
+    bySource.set(effectiveSource, existing);
   }
 
   const localLock = await readLocalLock();
@@ -542,20 +551,25 @@ export async function updateProjectSkills(
     return { successCount, failCount: updatable.length, foundCount: projectSkills.length };
   }
 
-  for (const [source, skillsForSource] of bySource) {
+  for (const [, skillsForSource] of bySource) {
     const firstEntry = skillsForSource[0]!.entry;
-    const sourceUrl = firstEntry.source;
+    const cloneSource = firstEntry.sourceUrl || firstEntry.source;
     const ref = firstEntry.ref;
 
+    // For deletion checks, filter lock entries with the same effective source.
+    const firstEffectiveSource = firstEntry.sourceUrl || firstEntry.source;
     const allLockedForSource = Object.entries(localLock.skills)
-      .filter(([_, entry]) => entry.source === source)
-      .map(([name, _]) => name);
+      .filter(([, entry]) => {
+        const entryEffectiveSource = entry.sourceUrl || entry.source;
+        return entryEffectiveSource === firstEffectiveSource;
+      })
+      .map(([name]) => name);
 
     let tempDir: string | null = null;
     let deletedSkills: string[] = [];
 
     try {
-      tempDir = await cloneRepo(sourceUrl, ref);
+      tempDir = await cloneRepo(cloneSource, ref);
       const discovered = await discoverSkills(tempDir);
 
       const discoveredPaths = discovered.map((s) => {
@@ -564,7 +578,7 @@ export async function updateProjectSkills(
       });
 
       deletedSkills = await checkAndPromptForDeletions(
-        source,
+        cloneSource,
         allLockedForSource,
         localLock.skills,
         false,
@@ -572,7 +586,7 @@ export async function updateProjectSkills(
         discoveredPaths
       );
     } catch (error) {
-      console.log(`${DIM}✗ Failed to check for deleted skills from ${source}${RESET}`);
+      console.log(`${DIM}✗ Failed to check for deleted skills from ${cloneSource}${RESET}`);
     } finally {
       if (tempDir) {
         await cleanupTempDir(tempDir);
@@ -584,7 +598,8 @@ export async function updateProjectSkills(
     for (const skill of remainingSkills) {
       const safeName = sanitizeMetadata(skill.name);
       console.log(`${TEXT}Updating ${safeName}...${RESET}`);
-      const installUrl = formatSourceInput(skill.entry.source, skill.entry.ref);
+      const installSource = skill.entry.sourceUrl || skill.entry.source;
+      const installUrl = formatSourceInput(installSource, skill.entry.ref);
 
       const result = spawnSync(
         process.execPath,
@@ -619,7 +634,10 @@ export function printLegacyProjectSkills(
     `${DIM}${legacy.length} project skill(s) cannot be updated automatically (installed before skillPath tracking):${RESET}`
   );
   for (const skill of legacy) {
-    const reinstall = formatSourceInput(skill.entry.source, skill.entry.ref);
+    const reinstall = formatSourceInput(
+      skill.entry.sourceUrl || skill.entry.source,
+      skill.entry.ref
+    );
     console.log(`  ${TEXT}•${RESET} ${sanitizeMetadata(skill.name)}`);
     console.log(`    ${DIM}To refresh: ${TEXT}npx skills add ${reinstall} -y${RESET}`);
   }

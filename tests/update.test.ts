@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { updateProjectSkills, updateGlobalSkills } from '../src/update.ts';
+import { spawnSync } from 'child_process';
+import {
+  updateProjectSkills,
+  updateGlobalSkills,
+  printLegacyProjectSkills,
+} from '../src/update.ts';
 import * as git from '../src/git.ts';
 import * as skills from '../src/skills.ts';
 import * as blob from '../src/blob.ts';
@@ -267,6 +272,439 @@ describe('Update Cleanup Unit Tests', () => {
       expect(localLock.computeSkillFolderHash).toHaveBeenCalledWith(
         join('/tmp/repo', 'skills/skill-a')
       );
+    });
+
+    it('should keep GitHub global update source path-targeted', async () => {
+      vi.mocked(skillLock.readSkillLock).mockResolvedValue({
+        version: 3,
+        skills: {
+          'skill-a': {
+            source: 'owner/repo',
+            sourceUrl: 'https://github.com/owner/repo.git',
+            ref: 'main',
+            skillPath: 'skills/skill-a/SKILL.md',
+            sourceType: 'github',
+            skillFolderHash: 'old-hash',
+            installedAt: '',
+            updatedAt: '',
+          },
+        },
+      });
+
+      vi.mocked(blob.fetchRepoTree).mockResolvedValue({
+        sha: 'rootsha',
+        branch: 'main',
+        tree: [
+          { path: 'skills/skill-a/SKILL.md', type: 'blob', sha: 'sha1' },
+          { path: 'skills/skill-a', type: 'tree', sha: 'abc' },
+        ],
+      });
+      vi.mocked(blob.findSkillMdPaths).mockReturnValue(['skills/skill-a/SKILL.md']);
+      vi.mocked(blob.getSkillFolderHashFromTree).mockReturnValue('new-hash');
+
+      await updateGlobalSkills({ yes: true });
+
+      expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.arrayContaining([
+          'add',
+          'owner/repo/skills/skill-a#main',
+          '--skill',
+          'skill-a',
+          '-g',
+          '-y',
+        ]),
+        expect.anything()
+      );
+      expect(vi.mocked(spawnSync).mock.calls[0]![1]).not.toContain(
+        'https://github.com/owner/repo.git#main'
+      );
+    });
+
+    it('should use sourceUrl when applying global non-GitHub git updates', async () => {
+      vi.mocked(skillLock.readSkillLock).mockResolvedValue({
+        version: 3,
+        skills: {
+          'skill-a': {
+            source: 'owner/repo',
+            sourceUrl: 'https://gitlab.com/owner/repo.git',
+            ref: 'main',
+            skillPath: 'skills/skill-a/SKILL.md',
+            sourceType: 'git',
+            skillFolderHash: 'old-hash',
+            installedAt: '',
+            updatedAt: '',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        { name: 'skill-a', path: '/tmp/repo/skills/skill-a', description: 'A', rawContent: '' },
+      ]);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateGlobalSkills({ yes: true });
+
+      expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.arrayContaining([
+          'add',
+          'https://gitlab.com/owner/repo.git#main',
+          '--skill',
+          'skill-a',
+          '-g',
+          '-y',
+        ]),
+        expect.anything()
+      );
+    });
+
+    it('keeps same normalized global sources isolated by sourceUrl during clone and deletion checks', async () => {
+      vi.mocked(skillLock.readSkillLock).mockResolvedValue({
+        version: 3,
+        skills: {
+          'github-skill': {
+            source: 'org/repo',
+            sourceUrl: 'https://github.com/org/repo.git',
+            skillPath: 'skills/github-skill/SKILL.md',
+            sourceType: 'git',
+            skillFolderHash: 'old-a',
+            installedAt: '',
+            updatedAt: '',
+          },
+          'gitlab-skill': {
+            source: 'org/repo',
+            sourceUrl: 'https://gitlab.example.com/org/repo.git',
+            skillPath: 'skills/gitlab-skill/SKILL.md',
+            sourceType: 'git',
+            skillFolderHash: 'old-b',
+            installedAt: '',
+            updatedAt: '',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockImplementation(async (source) =>
+        source === 'https://github.com/org/repo.git' ? '/tmp/github' : '/tmp/gitlab'
+      );
+      vi.mocked(skills.discoverSkills).mockImplementation(async (root) => [
+        {
+          name: root === '/tmp/github' ? 'github-skill' : 'gitlab-skill',
+          path: `${root}/skills/${root === '/tmp/github' ? 'github-skill' : 'gitlab-skill'}`,
+          description: 'A',
+          rawContent: '',
+        },
+      ]);
+      vi.mocked(p.confirm).mockResolvedValue(true);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('old-a');
+
+      await updateGlobalSkills();
+
+      expect(git.cloneRepo).toHaveBeenCalledTimes(2);
+      expect(git.cloneRepo).toHaveBeenCalledWith('https://github.com/org/repo.git', undefined);
+      expect(git.cloneRepo).toHaveBeenCalledWith(
+        'https://gitlab.example.com/org/repo.git',
+        undefined
+      );
+      expect(remove.removeCommand).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('updateProjectSkills with sourceUrl', () => {
+    it('should use sourceUrl for clone when available', async () => {
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 1,
+        skills: {
+          'skill-a': {
+            source: 'gradiant-organization/skill-inventory',
+            sourceUrl: 'https://gitlab.gradiant.co.kr/gradiant-organization/skill-inventory.git',
+            skillPath: 'skills/skill-a/SKILL.md',
+            sourceType: 'gitlab',
+            computedHash: 'abc',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        { name: 'skill-a', path: '/tmp/repo/skills/skill-a', description: 'A', rawContent: '' },
+      ]);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateProjectSkills({ yes: true });
+
+      // Should clone using sourceUrl, not the hostless source
+      expect(git.cloneRepo).toHaveBeenCalledWith(
+        'https://gitlab.gradiant.co.kr/gradiant-organization/skill-inventory.git',
+        undefined
+      );
+    });
+
+    it('should use sourceUrl in spawned add command', async () => {
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 1,
+        skills: {
+          'skill-a': {
+            source: 'gradiant-organization/skill-inventory',
+            sourceUrl: 'https://gitlab.gradiant.co.kr/gradiant-organization/skill-inventory.git',
+            ref: 'main',
+            skillPath: 'skills/skill-a/SKILL.md',
+            sourceType: 'gitlab',
+            computedHash: 'abc',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        { name: 'skill-a', path: '/tmp/repo/skills/skill-a', description: 'A', rawContent: '' },
+      ]);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateProjectSkills({ yes: true });
+
+      // The spawned add command should use sourceUrl with ref
+      expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.arrayContaining([
+          'add',
+          'https://gitlab.gradiant.co.kr/gradiant-organization/skill-inventory.git#main',
+          '--skill',
+          'skill-a',
+          '-y',
+        ]),
+        expect.anything()
+      );
+    });
+
+    it('should fall back to source when sourceUrl is not set', async () => {
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 1,
+        skills: {
+          'skill-a': {
+            source: 'owner/repo',
+            skillPath: 'skills/skill-a/SKILL.md',
+            sourceType: 'github',
+            computedHash: 'abc',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        { name: 'skill-a', path: '/tmp/repo/skills/skill-a', description: 'A', rawContent: '' },
+      ]);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateProjectSkills({ yes: true });
+
+      // Should clone using source (owner/repo) when no sourceUrl
+      expect(git.cloneRepo).toHaveBeenCalledWith('owner/repo', undefined);
+    });
+
+    it('should keep GitHub project update spawned source at repo root', async () => {
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 1,
+        skills: {
+          'skill-a': {
+            source: 'owner/repo',
+            ref: 'main',
+            skillPath: 'skills/skill-a/SKILL.md',
+            sourceType: 'github',
+            computedHash: 'abc',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        { name: 'skill-a', path: '/tmp/repo/skills/skill-a', description: 'A', rawContent: '' },
+      ]);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateProjectSkills({ yes: true });
+
+      expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.arrayContaining(['add', 'owner/repo#main', '--skill', 'skill-a', '-y']),
+        expect.anything()
+      );
+      expect(vi.mocked(spawnSync).mock.calls[0]![1]).not.toContain(
+        'owner/repo/skills/skill-a#main'
+      );
+    });
+
+    it('should group by effective source, separating different hosts', async () => {
+      // Two skills with same hostless "source" but different sourceUrl (different hosts)
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 1,
+        skills: {
+          'github-skill': {
+            source: 'org/repo',
+            skillPath: 'skills/github-skill/SKILL.md',
+            sourceType: 'github',
+            computedHash: 'aaa',
+          },
+          'gitlab-skill': {
+            source: 'org/repo',
+            sourceUrl: 'https://gitlab.example.com/org/repo.git',
+            skillPath: 'skills/gitlab-skill/SKILL.md',
+            sourceType: 'gitlab',
+            computedHash: 'bbb',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockResolvedValue('/tmp/repo');
+      vi.mocked(skills.discoverSkills).mockResolvedValue([
+        {
+          name: 'github-skill',
+          path: '/tmp/repo/skills/github-skill',
+          description: 'A',
+          rawContent: '',
+        },
+        {
+          name: 'gitlab-skill',
+          path: '/tmp/repo/skills/gitlab-skill',
+          description: 'B',
+          rawContent: '',
+        },
+      ]);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateProjectSkills({ yes: true });
+
+      // Should clone twice — once for each host
+      expect(git.cloneRepo).toHaveBeenCalledTimes(2);
+      expect(git.cloneRepo).toHaveBeenCalledWith('org/repo', undefined);
+      expect(git.cloneRepo).toHaveBeenCalledWith(
+        'https://gitlab.example.com/org/repo.git',
+        undefined
+      );
+    });
+
+    it('should not consider other sourceUrl entries deleted during deletion checks', async () => {
+      vi.mocked(localLock.readLocalLock).mockResolvedValue({
+        version: 1,
+        skills: {
+          'github-skill': {
+            source: 'org/repo',
+            skillPath: 'skills/github-skill/SKILL.md',
+            sourceType: 'github',
+            computedHash: 'aaa',
+          },
+          'gitlab-skill': {
+            source: 'org/repo',
+            sourceUrl: 'https://gitlab.example.com/org/repo.git',
+            skillPath: 'skills/gitlab-skill/SKILL.md',
+            sourceType: 'gitlab',
+            computedHash: 'bbb',
+          },
+        },
+      });
+
+      vi.mocked(git.cloneRepo).mockImplementation(async (source) => {
+        return source === 'org/repo' ? '/tmp/github' : '/tmp/gitlab';
+      });
+      vi.mocked(skills.discoverSkills).mockImplementation(async (root) => {
+        if (root === '/tmp/github') {
+          return [
+            {
+              name: 'github-skill',
+              path: '/tmp/github/skills/github-skill',
+              description: 'A',
+              rawContent: '',
+            },
+          ];
+        }
+        return [
+          {
+            name: 'gitlab-skill',
+            path: '/tmp/gitlab/skills/gitlab-skill',
+            description: 'B',
+            rawContent: '',
+          },
+        ];
+      });
+      vi.mocked(p.confirm).mockResolvedValue(true);
+      vi.mocked(localLock.computeSkillFolderHash).mockResolvedValue('new-hash');
+
+      await updateProjectSkills();
+
+      expect(remove.removeCommand).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('printLegacyProjectSkills', () => {
+    it('falls back to source when sourceUrl is not set', () => {
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      printLegacyProjectSkills([
+        {
+          name: 'github-skill',
+          source: 'owner/repo',
+          entry: {
+            source: 'owner/repo',
+            ref: 'v1',
+            sourceType: 'github',
+            computedHash: 'abc',
+          },
+        },
+      ]);
+
+      const output = consoleSpy.mock.calls.map((c) => c[0]).join('\n');
+      expect(output).toContain('owner/repo#v1');
+      expect(output).not.toContain('undefined');
+
+      consoleSpy.mockRestore();
+    });
+
+    it('does not append legacy skillPath to GitHub reinstall command', () => {
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      printLegacyProjectSkills([
+        {
+          name: 'github-skill',
+          source: 'owner/repo',
+          entry: {
+            source: 'owner/repo',
+            ref: 'v1',
+            sourceType: 'github',
+            skillPath: 'skills/github-skill/SKILL.md',
+            computedHash: 'abc',
+          },
+        },
+      ]);
+
+      const output = consoleSpy.mock.calls.map((c) => c[0]).join('\n');
+      expect(output).toContain('owner/repo#v1');
+      expect(output).not.toContain('owner/repo/skills/github-skill#v1');
+
+      consoleSpy.mockRestore();
+    });
+
+    it('uses sourceUrl with ref when sourceUrl exists', () => {
+      const consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      printLegacyProjectSkills([
+        {
+          name: 'gitlab-skill',
+          source: 'org/repo',
+          entry: {
+            source: 'org/repo',
+            sourceUrl: 'https://gitlab.example.com/org/repo.git',
+            ref: 'v1',
+            sourceType: 'git',
+            computedHash: 'abc',
+          },
+        },
+      ]);
+
+      const output = consoleSpy.mock.calls.map((c) => c[0]).join('\n');
+      expect(output).toContain('https://gitlab.example.com/org/repo.git#v1');
+
+      consoleSpy.mockRestore();
     });
   });
 });
