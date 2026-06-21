@@ -1561,6 +1561,8 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
     spinner.start('Installing skills...');
 
+    const createMissingAgentDirs = Boolean(options.agent?.length) || !options.yes;
+
     const results: {
       skill: string;
       agent: string;
@@ -1582,7 +1584,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           result = await installBlobSkillForAgent(
             { installName: blobSkill.name, files: blobSkill.files },
             agent,
-            { global: installGlobally, mode: installMode }
+            { global: installGlobally, mode: installMode, createMissingAgentDirs }
           );
         } else if (tempDir && skill.path === tempDir && skill.rawContent) {
           // Remote root-level SKILL.md: install the skill file, not the whole repository.
@@ -1596,6 +1598,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           result = await installSkillForAgent(skill, agent, {
             global: installGlobally,
             mode: installMode,
+            createMissingAgentDirs,
           });
         }
         results.push({
